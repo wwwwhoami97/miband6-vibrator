@@ -57,7 +57,7 @@ cd android
 gradle assembleDebug
 ```
 
-APK 输出在 `android/app/build/outputs/apk/debug/app-debug.apk`。安装后需在界面中填写手环蓝牙地址与 auth key（仓库不含任何真实密钥），并授予「附近设备」权限。
+APK 输出在 `android/app/build/outputs/apk/debug/app-debug.apk`。也可直接从 [Releases](https://github.com/wwwwhoami97/miband6-vibrator/releases) 下载已构建的 APK（当前 v1.0.0）。安装后需在界面中填写手环蓝牙地址与 auth key（仓库不含任何真实密钥），并授予「附近设备」权限。
 
 ## 协议参考
 
