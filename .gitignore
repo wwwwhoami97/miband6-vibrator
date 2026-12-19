@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# 本地配置（含手环地址、auth key、小米账号等敏感信息）
+config.json
+
+# Android / Gradle
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db

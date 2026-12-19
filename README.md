@@ -1,0 +1,68 @@
+# 小米手环6 震动控制器（Mi Band 6 Vibrator）
+
+在 PC 与 Android 上通过蓝牙连接小米手环6，自定义控制震动节奏与时长。
+
+> 仅支持小米手环6（固件 2021 新协议：ECDH B-163 认证 + 2021 分块传输）。其他代际手环协议不同，暂不支持。
+
+## 功能
+
+- 查询电量
+- 预设震动模式（短震 / 中震 / 长震 / 断续 / 心跳 / 闹钟）
+- 自定义节奏（多段「震动 ms / 停顿 ms」+ 整体重复次数，可保存为命名方案）
+- 强度档位（强 / 中 / 弱，通过脉冲占空比近似实现；手环6 固件本身无振幅调节）
+- 立即停止震动
+- PC 端：CLI + PySide6 图形界面，支持小米账号登录自动获取 auth key
+- Android 端：Kotlin + Jetpack Compose 原生 App
+
+## 目录结构
+
+- `miband6.py`：核心协议与 CLI
+- `ecdh_b163.py`：ECDH B-163 密钥协商
+- `gui.py`：PySide6 桌面界面
+- `fetch_key.py`：小米账号登录取 auth key
+- `config.example.json`：PC 配置示例
+- `android/`：Android 工程
+
+## 使用前准备
+
+1. 获取手环的蓝牙地址与 16 字节 auth key：使用 `fetch_key.py` 或 GUI 的「登录 / 获取密钥」登录小米账号获取，或从其他可信工具获取后手动填写。
+2. 手环同一时间只能被一个中心设备连接：连接前请断开手机「小米运动健康」及电脑蓝牙对手环的占用，并点亮手环屏幕使其广播。
+3. 复制 `config.example.json` 为 `config.json` 并填写 `address`、`auth_key`。`config.json` 已加入 `.gitignore`，不会被提交。
+
+## PC 端
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\pip install bleak PySide6 qasync requests huami-token playwright
+.\.venv\Scripts\python gui.py
+```
+
+CLI 示例：
+
+```powershell
+.\.venv\Scripts\python miband6.py battery
+.\.venv\Scripts\python miband6.py vibrate --preset heartbeat
+.\.venv\Scripts\python miband6.py vibrate --on 300 --off 300 --repeat 3
+.\.venv\Scripts\python miband6.py stop
+```
+
+登录小米账号触发二次验证时，`fetch_key.py` 会用系统 Edge 浏览器打开验证页面（需安装 Edge）。
+
+## Android 端
+
+使用 Android Studio 打开 `android/` 目录，或命令行构建（需要 JDK 17+ 与 Android SDK，compileSdk 36）：
+
+```powershell
+cd android
+gradle assembleDebug
+```
+
+APK 输出在 `android/app/build/outputs/apk/debug/app-debug.apk`。安装后需在界面中填写手环蓝牙地址与 auth key（仓库不含任何真实密钥），并授予「附近设备」权限。
+
+## 协议参考
+
+认证与分块编解码逻辑参考了 Gadgetbridge 的开源实现（HuamiSupport / InitOperation2021 / ECDH_B163 等）。本项目与小米 / 华米官方无关，仅供学习与个人使用。
+
+## 免责声明
+
+使用本工具产生的任何后果由使用者自行承担；请仅操作自己拥有或已获授权的手环。
