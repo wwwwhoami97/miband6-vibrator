@@ -12,7 +12,7 @@
 - 强度档位（强 / 中 / 弱，通过脉冲占空比近似实现；手环6 固件本身无振幅调节）
 - 立即停止震动
 - PC 端：CLI + PySide6 图形界面，支持小米账号登录自动获取 auth key
-- Android 端：Kotlin + Jetpack Compose 原生 App
+- Android 端：Kotlin + Jetpack Compose 原生 App，支持扫描附近小米手环6、选择连接、多手环配置保存、小米账号登录取 auth key
 
 ## 目录结构
 
@@ -57,7 +57,14 @@ cd android
 gradle assembleDebug
 ```
 
-APK 输出在 `android/app/build/outputs/apk/debug/app-debug.apk`。也可直接从 [Releases](https://github.com/wwwwhoami97/miband6-vibrator/releases) 下载已构建的 APK（当前 v1.0.1）。安装后需在界面中填写手环蓝牙地址与 auth key（仓库不含任何真实密钥），并授予「附近设备」权限。
+APK 输出在 `android/app/build/outputs/apk/debug/app-debug.apk`。也可直接从 [Releases](https://github.com/wwwwhoami97/miband6-vibrator/releases) 下载已构建的 APK（当前 v1.1.0）。
+
+Android App 使用方式：
+1. 打开手机蓝牙并点亮手环屏幕，确保「小米运动健康」与电脑蓝牙未占用手环。
+2. 点击「扫描附近的小米手环6」，授予「附近设备」权限（Android 11 及以下还需定位权限并开启系统定位），约 10 秒后从列表中点选目标手环。
+3. 已保存过 auth key 的手环会直接连接；首次连接的新手环会弹窗要求填写 auth key，连接成功后自动保存为手环档案，之后可一键选择连接。
+4. 可在「手环配置」中点「小米账号登录获取密钥」：登录小米账号（可能需要二次验证），从账号下已绑定设备中直接选择，自动填充地址与 auth key 并保存档案；在扫描新设备的弹窗中也可选择「从小米账号自动获取 auth key」，按 MAC 自动匹配并连接。登录密码不会保存。
+5. 也可手动输入蓝牙地址与 auth key，连接成功后同样会保存档案。仓库不含任何真实密钥。
 
 ## 协议参考
 

@@ -4,12 +4,20 @@ import android.app.Application
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.miband6.vibrator.auth.CloudDevice
+import com.miband6.vibrator.auth.LoginStartResult
+import com.miband6.vibrator.auth.XiaomiAccountClient
+import com.miband6.vibrator.auth.XiaomiCredentials
 import com.miband6.vibrator.ble.BandGatt
+import com.miband6.vibrator.ble.BandScanner
 import com.miband6.vibrator.ble.BandSession
+import com.miband6.vibrator.ble.ScanCandidate
 import com.miband6.vibrator.data.AppConfig
 import com.miband6.vibrator.data.CustomPattern
+import com.miband6.vibrator.data.SavedBand
 import com.miband6.vibrator.protocol.INTENSITY_LEVELS
 import com.miband6.vibrator.protocol.VibrationPreset
 import com.miband6.vibrator.protocol.expandIntensity
@@ -22,10 +30,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+
+data class WebAuthState(
+    val notificationUrl: String,
+    val deviceId: String,
+    val status: String = "",
+)
 
 data class UiState(
     val connected: Boolean = false,
@@ -33,11 +48,24 @@ data class UiState(
     val battery: Int? = null,
     val address: String = "",
     val authKey: String = "",
+    val bandName: String = "",
     val intensity: String = "strong",
     val steps: List<Pair<Int, Int>> = listOf(300 to 300),
     val repeat: Int = 3,
     val savedPatterns: List<String> = emptyList(),
     val selectedPattern: String = "",
+    val savedBands: List<SavedBand> = emptyList(),
+    val scanning: Boolean = false,
+    val scanPerformed: Boolean = false,
+    val scanResults: List<ScanCandidate> = emptyList(),
+    val pendingScanDevice: ScanCandidate? = null,
+    val loginDialogVisible: Boolean = false,
+    val loginBusy: Boolean = false,
+    val loginStatus: String = "",
+    val loginAccount: String = "",
+    val loginRegion: String = "cn",
+    val webAuth: WebAuthState? = null,
+    val cloudDevices: List<CloudDevice> = emptyList(),
     val vibrating: Boolean = false,
     val logLines: List<String> = emptyList(),
 ) {
@@ -54,15 +82,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var session: BandSession? = null
     private var connectJob: Job? = null
     private var vibrateJob: Job? = null
+    private val scanner = BandScanner()
+    private var scanJob: Job? = null
+    private val xiaomiClient = XiaomiAccountClient()
+    private var loginJob: Job? = null
+    private var webAuthJob: Job? = null
+    private var webAuthCreds: XiaomiCredentials? = null
+    @Volatile
+    private var webAuthEndUrl: String? = null
+    @Volatile
+    private var webAuthPragma: String? = null
+    private var pendingLoginDevice: ScanCandidate? = null
 
     init {
         val patterns = config.customPatterns().keys.toList()
+        val bands = config.savedBands()
+        val activeAddress = config.address
+        val activeBand = bands.firstOrNull { it.address.equals(activeAddress.trim(), ignoreCase = true) }
         _uiState.value = UiState(
-            address = config.address,
+            address = activeAddress,
             authKey = config.authKey,
+            bandName = config.bandName.ifBlank { activeBand?.name ?: "" },
             intensity = config.intensity,
             savedPatterns = patterns,
             selectedPattern = patterns.firstOrNull() ?: "",
+            savedBands = bands,
+            loginAccount = config.xiaomiAccount,
+            loginRegion = config.xiaomiRegion,
         )
         log("就绪")
     }
@@ -86,6 +132,150 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateAuthKey(value: String) {
         config.authKey = value
         _uiState.update { it.copy(authKey = value) }
+    }
+
+    // ---------- 扫描与多手环管理 ----------
+
+    fun startScan() {
+        val s = _uiState.value
+        if (s.connected || s.connecting) {
+            log("请先断开当前手环连接再扫描")
+            return
+        }
+        if (s.scanning) return
+        val app = getApplication<Application>()
+        val adapter = (app.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        if (adapter == null) {
+            log("此设备不支持蓝牙")
+            return
+        }
+        if (!adapter.isEnabled) {
+            log("请先打开手机蓝牙")
+            return
+        }
+        _uiState.update { it.copy(scanning = true, scanPerformed = true, scanResults = emptyList()) }
+        log("开始扫描附近的小米手环6…")
+        val seen = HashSet<String>()
+        scanner.start(
+            adapter,
+            onResult = { item ->
+                val isNew = seen.add(item.address)
+                _uiState.update { st ->
+                    if (!st.scanning) {
+                        st
+                    } else {
+                        val rest = st.scanResults.filterNot { it.address == item.address }
+                        st.copy(scanResults = (rest + item).sortedByDescending { it.rssi })
+                    }
+                }
+                if (isNew) log("发现手环6: ${item.name.ifBlank { "小米手环6" }} (${item.address}) 信号 ${item.rssi}dBm")
+            },
+            onError = { msg ->
+                log(msg)
+                stopScanInternal()
+            },
+        )
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
+            delay(SCAN_DURATION_MS)
+            if (_uiState.value.scanning) {
+                stopScanInternal()
+                val count = _uiState.value.scanResults.size
+                log("扫描结束，共发现 $count 台手环6")
+                if (count == 0) {
+                    log("提示: 请点亮手环屏幕，强行停止小米运动健康/关闭其他设备蓝牙后重试")
+                }
+            }
+        }
+    }
+
+    /** 用户手动停止扫描。 */
+    fun stopScan() {
+        if (!_uiState.value.scanning) return
+        scanJob?.cancel()
+        scanJob = null
+        stopScanInternal()
+        log("已停止扫描")
+    }
+
+    private fun stopScanInternal() {
+        scanner.stop()
+        if (_uiState.value.scanning) {
+            _uiState.update { it.copy(scanning = false) }
+        }
+    }
+
+    /** 点击扫描结果：已保存且 key 有效则直接选中并连接；否则弹出 key 输入框。 */
+    fun onScanResultClick(item: ScanCandidate) {
+        val s = _uiState.value
+        if (s.connected || s.connecting) return
+        val saved = config.savedBands().firstOrNull {
+            it.address.equals(item.address.trim(), ignoreCase = true)
+        }
+        if (saved != null && parseKey(saved.authKey) != null) {
+            stopScanInternal()
+            scanJob?.cancel()
+            scanJob = null
+            selectBand(saved.address, saved.name.ifBlank { item.name }, saved.authKey)
+            log("选择已保存手环：${saved.name.ifBlank { saved.address }}（${saved.address}）")
+            connect()
+        } else {
+            _uiState.update { it.copy(pendingScanDevice = item) }
+        }
+    }
+
+    fun cancelPendingDevice() {
+        _uiState.update { it.copy(pendingScanDevice = null) }
+    }
+
+    /** 扫描到的新手环：填写 auth key 后选中并连接，连接成功后自动保存档案。 */
+    fun connectPendingDevice(keyText: String) {
+        val item = _uiState.value.pendingScanDevice ?: return
+        if (parseKey(keyText) == null) {
+            log("auth key 格式不正确（应为 32 位十六进制）")
+            return
+        }
+        _uiState.update { it.copy(pendingScanDevice = null) }
+        stopScanInternal()
+        scanJob?.cancel()
+        scanJob = null
+        selectBand(item.address, item.name.ifBlank { "小米手环6" }, keyText.trim())
+        log("选择手环：${item.name.ifBlank { item.address }}（${item.address}）")
+        connect()
+    }
+
+    fun selectSavedBand(band: SavedBand) {
+        val s = _uiState.value
+        if (s.connected || s.connecting) {
+            log("请先断开当前连接再切换手环")
+            return
+        }
+        selectBand(band.address, band.name, band.authKey)
+        log("已选择手环：${band.name.ifBlank { band.address }}（${band.address}）")
+    }
+
+    fun deleteSavedBand(band: SavedBand) {
+        val s = _uiState.value
+        if (s.connected || s.connecting) {
+            log("请先断开当前连接再删除手环")
+            return
+        }
+        config.deleteBand(band.address)
+        refreshSavedBands()
+        log("已删除保存的手环：${band.name.ifBlank { band.address }}（${band.address}）")
+    }
+
+    private fun selectBand(address: String, name: String, key: String) {
+        val addr = address.trim().uppercase()
+        val trimmedKey = key.trim()
+        config.address = addr
+        config.authKey = trimmedKey
+        config.bandName = name
+        _uiState.update { it.copy(address = addr, authKey = trimmedKey, bandName = name) }
+    }
+
+    private fun refreshSavedBands() {
+        _uiState.update { it.copy(savedBands = config.savedBands()) }
     }
 
     fun setIntensity(code: String) {
@@ -193,6 +383,329 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ---------- 小米账号登录 ----------
+
+    fun openLoginDialog() {
+        pendingLoginDevice = null
+        _uiState.update {
+            it.copy(loginDialogVisible = true, loginStatus = "", cloudDevices = emptyList())
+        }
+    }
+
+    /** 从扫描设备的 key 输入弹窗跳转到账号登录，登录后按 MAC 自动匹配该手环的 key。 */
+    fun openLoginForPendingDevice() {
+        val device = _uiState.value.pendingScanDevice ?: return
+        pendingLoginDevice = device
+        _uiState.update {
+            it.copy(
+                pendingScanDevice = null,
+                loginDialogVisible = true,
+                loginStatus = "",
+                cloudDevices = emptyList(),
+            )
+        }
+    }
+
+    fun closeLoginDialog() {
+        if (_uiState.value.loginBusy) return
+        _uiState.update { it.copy(loginDialogVisible = false, loginStatus = "") }
+    }
+
+    fun clearCloudDevices() {
+        _uiState.update { it.copy(cloudDevices = emptyList()) }
+    }
+
+    fun loginXiaomi(account: String, password: String, region: String) {
+        val user = account.trim()
+        val pwd = password
+        val reg = region.trim().lowercase().ifBlank { "cn" }
+        if (user.isEmpty() || pwd.isEmpty()) {
+            _uiState.update { it.copy(loginStatus = "请填写小米账号和密码") }
+            return
+        }
+        if (_uiState.value.loginBusy || _uiState.value.webAuth != null) return
+        if (_uiState.value.connected || _uiState.value.connecting) {
+            _uiState.update { it.copy(loginStatus = "请先断开手环连接再登录账号") }
+            return
+        }
+        config.xiaomiAccount = user
+        config.xiaomiRegion = reg
+        loginJob?.cancel()
+        loginJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    loginBusy = true,
+                    loginStatus = "正在登录小米账号…",
+                    loginAccount = user,
+                    loginRegion = reg,
+                )
+            }
+            log("开始登录小米账号…")
+            try {
+                val result = withContext(Dispatchers.IO) { xiaomiClient.beginLogin(user, pwd) }
+                when (result) {
+                    is LoginStartResult.Need2Fa -> {
+                        webAuthCreds = result.credentials
+                        webAuthEndUrl = null
+                        webAuthPragma = null
+                        _uiState.update {
+                            it.copy(
+                                loginBusy = false,
+                                loginStatus = "需要二次验证",
+                                loginDialogVisible = false,
+                                webAuth = WebAuthState(result.notificationUrl, result.deviceId),
+                            )
+                        }
+                        log("小米账号要求二次验证，请在页面中完成验证")
+                        startWebAuthPolling(reg)
+                    }
+                    is LoginStartResult.Success -> {
+                        log("登录成功，正在读取已绑定设备…")
+                        _uiState.update { it.copy(loginStatus = "正在读取设备列表…") }
+                        val devices = withContext(Dispatchers.IO) {
+                            xiaomiClient.fetchCloudDevices(result.credentials, reg)
+                        }
+                        onLoginDevicesFetched(devices)
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: e.javaClass.simpleName
+                log("登录失败: $msg")
+                _uiState.update {
+                    it.copy(loginBusy = false, loginStatus = "登录失败: $msg", loginDialogVisible = true)
+                }
+            }
+        }
+    }
+
+    fun cancelLogin() {
+        loginJob?.cancel()
+        loginJob = null
+        webAuthJob?.cancel()
+        webAuthJob = null
+        webAuthCreds = null
+        webAuthEndUrl = null
+        webAuthPragma = null
+        pendingLoginDevice = null
+        _uiState.update {
+            it.copy(loginBusy = false, loginStatus = "", webAuth = null, loginDialogVisible = true)
+        }
+        log("已取消登录")
+    }
+
+    fun cancelWebAuth() {
+        if (_uiState.value.webAuth == null) return
+        webAuthJob?.cancel()
+        webAuthJob = null
+        webAuthCreds = null
+        webAuthEndUrl = null
+        webAuthPragma = null
+        pendingLoginDevice = null
+        _uiState.update {
+            it.copy(
+                webAuth = null,
+                loginBusy = false,
+                loginStatus = "已取消二次验证",
+                loginDialogVisible = true,
+            )
+        }
+        log("已取消二次验证")
+    }
+
+    /** WebView 回调：记录访问到的 URL，用于提取 Auth2/end 地址。 */
+    fun reportWebAuthUrl(url: String) {
+        if (_uiState.value.webAuth == null) return
+        if (url.contains("serviceLoginAuth2/end", ignoreCase = true)) {
+            webAuthEndUrl = url
+        }
+    }
+
+    /** WebView 回调：记录 JS 捕获到的 extension-pragma 响应头（含 ssecurity）。 */
+    fun reportWebAuthPragma(header: String) {
+        if (_uiState.value.webAuth == null) return
+        if (header.contains("ssecurity")) {
+            webAuthPragma = header
+        }
+    }
+
+    private fun startWebAuthPolling(region: String) {
+        webAuthJob?.cancel()
+        webAuthJob = viewModelScope.launch {
+            val creds = webAuthCreds ?: return@launch
+            val deadline = System.currentTimeMillis() + 300_000L
+            var resolved: XiaomiCredentials? = null
+            while (isActive && System.currentTimeMillis() < deadline) {
+                delay(700)
+                if (_uiState.value.webAuth == null) return@launch
+                val cookies = collectWebViewCookies()
+                if (cookies["serviceToken"].isNullOrBlank() || cookies["cUserId"].isNullOrBlank()) continue
+                _uiState.update { st ->
+                    st.copy(webAuth = st.webAuth?.copy(status = "验证完成，正在获取登录凭证…"))
+                }
+                try {
+                    resolved = withContext(Dispatchers.IO) {
+                        xiaomiClient.complete2Fa(creds, cookies, webAuthEndUrl, webAuthPragma)
+                    }
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val msg = e.message ?: e.javaClass.simpleName
+                    log("二次验证后获取凭证失败: $msg")
+                    webAuthJob = null
+                    _uiState.update {
+                        it.copy(
+                            webAuth = null,
+                            loginBusy = false,
+                            loginStatus = "二次验证后获取凭证失败: $msg",
+                            loginDialogVisible = true,
+                        )
+                    }
+                    return@launch
+                }
+            }
+            val finalCreds = resolved
+            if (finalCreds == null) {
+                if (isActive && _uiState.value.webAuth != null) {
+                    log("二次验证超时")
+                    _uiState.update {
+                        it.copy(
+                            webAuth = null,
+                            loginBusy = false,
+                            loginStatus = "二次验证超时，请重试",
+                            loginDialogVisible = true,
+                        )
+                    }
+                }
+                return@launch
+            }
+            webAuthCreds = null
+            webAuthEndUrl = null
+            webAuthPragma = null
+            _uiState.update { it.copy(webAuth = null) }
+            log("二次验证完成，正在读取已绑定设备…")
+            try {
+                val devices = withContext(Dispatchers.IO) {
+                    xiaomiClient.fetchCloudDevices(finalCreds, region)
+                }
+                onLoginDevicesFetched(devices)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: e.javaClass.simpleName
+                log("读取设备列表失败: $msg")
+                _uiState.update {
+                    it.copy(
+                        loginBusy = false,
+                        loginStatus = "读取设备列表失败: $msg",
+                        loginDialogVisible = true,
+                        webAuth = null,
+                    )
+                }
+            }
+        }
+    }
+
+    private fun collectWebViewCookies(): Map<String, String> {
+        val cm = CookieManager.getInstance()
+        val result = LinkedHashMap<String, String>()
+        for (url in COOKIE_URLS) {
+            val raw = try {
+                cm.getCookie(url)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            for (part in raw.split(";")) {
+                val kv = part.trim()
+                val idx = kv.indexOf('=')
+                if (idx <= 0) continue
+                val name = kv.substring(0, idx).trim()
+                val value = kv.substring(idx + 1).trim()
+                if (name.isNotEmpty() && !result.containsKey(name)) result[name] = value
+            }
+        }
+        return result
+    }
+
+    private fun onLoginDevicesFetched(devices: List<CloudDevice>) {
+        log("读取到 ${devices.size} 台已绑定设备")
+        for (d in devices) {
+            log("设备: ${d.name} MAC=${d.mac} auth_key=${if (d.authKey.isNotBlank()) "有" else "无"}")
+        }
+        val pending = pendingLoginDevice
+        if (pending != null) {
+            val match = devices.firstOrNull {
+                it.mac.equals(pending.address, ignoreCase = true) && parseKey(it.authKey) != null
+            }
+            if (match != null) {
+                pendingLoginDevice = null
+                val name = match.name.ifBlank { pending.name.ifBlank { "小米手环6" } }
+                selectBand(pending.address, name, match.authKey)
+                _uiState.update {
+                    it.copy(
+                        loginBusy = false,
+                        loginStatus = "",
+                        loginDialogVisible = false,
+                        cloudDevices = emptyList(),
+                    )
+                }
+                log("已从账号匹配到手环 ${match.name}（${match.mac}）的 auth key")
+                connect()
+                return
+            }
+            log("未在账号设备中找到与扫描手环 MAC 匹配的设备")
+        }
+        pendingLoginDevice = null
+        if (devices.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    loginBusy = false,
+                    loginStatus = "登录成功，但账号下未找到已绑定设备",
+                    loginDialogVisible = true,
+                    cloudDevices = emptyList(),
+                )
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                loginBusy = false,
+                loginStatus = "",
+                loginDialogVisible = false,
+                cloudDevices = devices,
+            )
+        }
+    }
+
+    fun importCloudDevice(device: CloudDevice) {
+        val key = parseKey(device.authKey)
+        if (key == null) {
+            log("该设备的 auth key 格式无效")
+            return
+        }
+        val addr = device.mac.trim().uppercase()
+        if (!BluetoothAdapter.checkBluetoothAddress(addr)) {
+            log("该设备 MAC 地址无效: ${device.mac}")
+            return
+        }
+        val name = device.name.ifBlank { "小米手环6" }
+        val existing = config.savedBands().firstOrNull { it.address.equals(addr, ignoreCase = true) }
+        config.saveBand(
+            SavedBand(
+                address = addr,
+                name = name,
+                authKey = device.authKey.trim(),
+                lastConnectedAt = existing?.lastConnectedAt ?: 0L,
+            )
+        )
+        refreshSavedBands()
+        selectBand(addr, name, device.authKey.trim())
+        _uiState.update { it.copy(cloudDevices = emptyList(), loginDialogVisible = false) }
+        log("已从账号导入手环档案：$name（$addr）")
+    }
+
     // ---------- 连接管理 ----------
 
     fun connect() {
@@ -218,6 +731,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             log("请先打开手机蓝牙")
             return
         }
+        if (_uiState.value.scanning) {
+            scanJob?.cancel()
+            scanJob = null
+            stopScanInternal()
+        }
         connectJob?.cancel()
         connectJob = viewModelScope.launch {
             _uiState.update { it.copy(connecting = true) }
@@ -236,7 +754,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 session = newBand
                 newGatt.onDisconnected = { onLinkLost(newGatt) }
                 log("已连接并认证（MTU=$mtu）")
-                _uiState.update { it.copy(connected = true, battery = null) }
+                val current = _uiState.value
+                val name = current.bandName.ifBlank { "小米手环6" }
+                config.bandName = name
+                config.saveBand(
+                    SavedBand(
+                        address = address,
+                        name = name,
+                        authKey = current.authKey.trim(),
+                        lastConnectedAt = System.currentTimeMillis(),
+                    )
+                )
+                refreshSavedBands()
+                _uiState.update { it.copy(connected = true, battery = null, bandName = name) }
                 refreshBattery()
             } catch (e: CancellationException) {
                 band?.close()
@@ -398,6 +928,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         vibrateJob?.cancel()
         connectJob?.cancel()
+        scanJob?.cancel()
+        loginJob?.cancel()
+        webAuthJob?.cancel()
+        scanner.stop()
         val s = session
         val g = gatt
         session = null
@@ -411,5 +945,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } catch (_: Exception) {
         }
         super.onCleared()
+    }
+
+    companion object {
+        private const val SCAN_DURATION_MS = 10_000L
+
+        private val COOKIE_URLS = listOf(
+            "https://account.xiaomi.com/",
+            "https://sts.api.io.mi.com/",
+            "https://sts-hlth.io.mi.com/",
+            "https://hlth.io.mi.com/",
+            "https://api.io.mi.com/",
+            "https://mi.com/",
+        )
     }
 }

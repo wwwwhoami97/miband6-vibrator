@@ -1,8 +1,15 @@
 package com.miband6.vibrator.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.location.LocationManager
 import android.os.Build
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -35,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,9 +55,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.miband6.vibrator.auth.CloudDevice
+import com.miband6.vibrator.ble.ScanCandidate
 import com.miband6.vibrator.protocol.INTENSITY_LEVELS
 import com.miband6.vibrator.protocol.PRESETS
 
@@ -92,6 +105,37 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
         }
     }
 
+    val scanPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val allGranted = scanPermissions().all { perm ->
+            result[perm] == true ||
+                ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
+        if (allGranted) {
+            viewModel.startScan()
+        } else {
+            viewModel.report("未授予扫描所需权限，无法扫描附近手环")
+        }
+    }
+
+    val onScanClick: () -> Unit = {
+        if (state.scanning) {
+            viewModel.stopScan()
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && !isLocationEnabled(context)) {
+            viewModel.report("Android 11 及以下需要开启系统定位才能扫描 BLE，请打开定位后重试")
+        } else {
+            val missing = scanPermissions().filter {
+                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+            }
+            if (missing.isEmpty()) {
+                viewModel.startScan()
+            } else {
+                scanPermissionLauncher.launch(missing.toTypedArray())
+            }
+        }
+    }
+
     Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
         Column(
             modifier = Modifier
@@ -112,6 +156,7 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
                                 else -> "未连接"
                             }
                         )
+                        if (state.connected && state.bandName.isNotBlank()) append(" · ${state.bandName}")
                         state.battery?.let { append(" · 电量 $it%") }
                     },
                     style = MaterialTheme.typography.titleMedium,
@@ -131,7 +176,112 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
                     modifier = Modifier.padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text("手环配置", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        text = if (state.bandName.isNotBlank()) "手环配置 · ${state.bandName}" else "手环配置",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+
+                    // 已保存手环列表
+                    if (state.savedBands.isNotEmpty()) {
+                        Text("已保存手环", style = MaterialTheme.typography.labelMedium)
+                        state.savedBands.forEach { band ->
+                            val isCurrent = band.address.equals(state.address.trim(), ignoreCase = true)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = band.name.ifBlank { "小米手环6" } + if (isCurrent) "（当前）" else "",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = band.address,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                TextButton(
+                                    onClick = { viewModel.selectSavedBand(band) },
+                                    enabled = !state.connected && !state.connecting && !isCurrent,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) { Text("选择") }
+                                TextButton(
+                                    onClick = { viewModel.deleteSavedBand(band) },
+                                    enabled = !state.connected && !state.connecting,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) { Text("删除") }
+                            }
+                        }
+                    }
+
+                    // 扫描附近小米手环6
+                    Button(
+                        onClick = onScanClick,
+                        enabled = !state.connected && !state.connecting,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (state.scanning) "停止扫描" else "扫描附近的小米手环6") }
+                    if (state.scanning) {
+                        Text(
+                            "正在扫描…（约 10 秒，请保持手环亮屏且未被其他设备连接）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    if (state.scanResults.isNotEmpty()) {
+                        Text("扫描结果（点击选择并连接）", style = MaterialTheme.typography.labelMedium)
+                        state.scanResults.forEach { item ->
+                            val saved = state.savedBands.any { it.address.equals(item.address, true) }
+                            val isCurrent = item.address.equals(state.address.trim(), true)
+                            OutlinedButton(
+                                onClick = { viewModel.onScanResultClick(item) },
+                                enabled = !state.connected && !state.connecting,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalAlignment = Alignment.Start,
+                                ) {
+                                    Text(
+                                        text = item.name.ifBlank { "小米手环6" } + when {
+                                            saved && isCurrent -> " · 已保存 · 当前"
+                                            saved -> " · 已保存"
+                                            isCurrent -> " · 当前"
+                                            else -> ""
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = item.address,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Text("${item.rssi} dBm", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    } else if (!state.scanning && state.scanPerformed) {
+                        Text(
+                            "未发现附近的小米手环6：请点亮手环屏幕，强行停止「小米运动健康」，关闭电脑/其他设备蓝牙后重试；也可手动输入下方地址。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    // 小米账号登录获取密钥
+                    OutlinedButton(
+                        onClick = viewModel::openLoginDialog,
+                        enabled = !state.connected && !state.connecting && !state.loginBusy,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("小米账号登录获取密钥") }
+
+                    // 手动输入（兜底/高级）
                     OutlinedTextField(
                         value = state.address,
                         onValueChange = viewModel::updateAddress,
@@ -148,6 +298,11 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
                         singleLine = true,
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        "连接成功的手环会自动保存为档案，下次可直接选择或从扫描结果一键连接",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -318,6 +473,44 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
         }
     }
 
+    state.pendingScanDevice?.let { device ->
+        AuthKeyDialog(
+            device = device,
+            onDismiss = viewModel::cancelPendingDevice,
+            onConfirm = { key -> viewModel.connectPendingDevice(key) },
+            onCloudLogin = viewModel::openLoginForPendingDevice,
+        )
+    }
+
+    if (state.loginDialogVisible) {
+        XiaomiLoginDialog(
+            initialAccount = state.loginAccount,
+            initialRegion = state.loginRegion,
+            busy = state.loginBusy,
+            status = state.loginStatus,
+            onLogin = { account, password, region -> viewModel.loginXiaomi(account, password, region) },
+            onCancelBusy = viewModel::cancelLogin,
+            onDismiss = viewModel::closeLoginDialog,
+        )
+    }
+
+    state.webAuth?.let { auth ->
+        WebAuthDialog(
+            state = auth,
+            onUrl = viewModel::reportWebAuthUrl,
+            onPragma = viewModel::reportWebAuthPragma,
+            onCancel = viewModel::cancelWebAuth,
+        )
+    }
+
+    if (state.cloudDevices.isNotEmpty()) {
+        CloudDevicesDialog(
+            devices = state.cloudDevices,
+            onSelect = viewModel::importCloudDevice,
+            onDismiss = viewModel::clearCloudDevices,
+        )
+    }
+
     if (showSaveDialog) {
         var name by remember { mutableStateOf(state.selectedPattern) }
         AlertDialog(
@@ -342,6 +535,329 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
             },
         )
     }
+}
+
+private fun scanPermissions(): Array<String> =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+    } else {
+        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+    }
+
+private fun isLocationEnabled(context: Context): Boolean {
+    val lm = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        lm.isLocationEnabled
+    } else {
+        lm.isProviderEnabled(LocationManager.GPS_PROVIDER) ||
+            lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)
+    }
+}
+
+@Composable
+private fun AuthKeyDialog(
+    device: ScanCandidate,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+    onCloudLogin: () -> Unit,
+) {
+    var key by remember(device.address) { mutableStateOf("") }
+    var error by remember(device.address) { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("输入手环 auth key") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "${device.name.ifBlank { "小米手环6" }}（${device.address}）",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                OutlinedTextField(
+                    value = key,
+                    onValueChange = {
+                        key = it
+                        error = ""
+                    },
+                    label = { Text("auth key（32 位十六进制）") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    isError = error.isNotEmpty(),
+                    supportingText = {
+                        Text(error.ifBlank { "首次连接该手环需填写，也可从小米账号自动获取" })
+                    },
+                )
+                TextButton(
+                    onClick = onCloudLogin,
+                    contentPadding = PaddingValues(0.dp),
+                ) { Text("从小米账号自动获取 auth key") }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val k = key.trim()
+                val hex = if (k.startsWith("0x", ignoreCase = true)) k.substring(2) else k
+                if (hex.length != 32 || !hex.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) {
+                    error = "auth key 应为 32 位十六进制"
+                } else {
+                    onConfirm(k)
+                }
+            }) { Text("连接") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
+}
+
+@Composable
+private fun XiaomiLoginDialog(
+    initialAccount: String,
+    initialRegion: String,
+    busy: Boolean,
+    status: String,
+    onLogin: (String, String, String) -> Unit,
+    onCancelBusy: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var account by remember { mutableStateOf(initialAccount) }
+    var password by remember { mutableStateOf("") }
+    var region by remember { mutableStateOf(initialRegion.ifBlank { "cn" }) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("小米账号登录") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = account,
+                    onValueChange = { account = it },
+                    label = { Text("账号（手机号/邮箱）") },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("密码") },
+                    singleLine = true,
+                    enabled = !busy,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = region,
+                    onValueChange = { region = it },
+                    label = { Text("服务器地区（cn/us/de/ru/sg/tw/in/i2）") },
+                    singleLine = true,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (status.isNotBlank()) {
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (status.contains("失败") || status.contains("错误") || status.contains("超时")) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+                Text(
+                    "登录仅用于从小米云端读取已绑定手环的 auth key，密码不会保存",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onLogin(account, password, region) },
+                enabled = !busy,
+            ) { Text(if (busy) "请稍候…" else "登录") }
+        },
+        dismissButton = {
+            TextButton(onClick = { if (busy) onCancelBusy() else onDismiss() }) {
+                Text(if (busy) "取消登录" else "取消")
+            }
+        },
+    )
+}
+
+private class WebAuthBridge(private val onPragma: (String) -> Unit) {
+    @JavascriptInterface
+    fun onExtensionPragma(header: String) {
+        onPragma(header)
+    }
+}
+
+private const val PRAGMA_HOOK_JS = """
+(function(){
+  if (window.__miBandHook) return;
+  window.__miBandHook = true;
+  function report(h) {
+    if (h && h.indexOf('ssecurity') >= 0) {
+      try { window.MiBandBridge.onExtensionPragma(String(h)); } catch (e) {}
+    }
+  }
+  var origOpen = XMLHttpRequest.prototype.open;
+  var origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function() {
+    this.__mbHooked = false;
+    return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.send = function() {
+    var xhr = this;
+    if (!xhr.__mbHooked) {
+      xhr.__mbHooked = true;
+      xhr.addEventListener('readystatechange', function() {
+        try {
+          var h = xhr.getResponseHeader('extension-pragma');
+          if (h) report(h);
+        } catch (e) {}
+      });
+    }
+    return origSend.apply(this, arguments);
+  };
+  var origFetch = window.fetch;
+  if (origFetch) {
+    window.fetch = function() {
+      return origFetch.apply(this, arguments).then(function(resp) {
+        try {
+          var h = resp.headers && resp.headers.get('extension-pragma');
+          if (h) report(h);
+        } catch (e) {}
+        return resp;
+      });
+    };
+  }
+})();
+"""
+
+@Composable
+private fun WebAuthDialog(
+    state: WebAuthState,
+    onUrl: (String) -> Unit,
+    onPragma: (String) -> Unit,
+    onCancel: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onCancel,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = false,
+        ),
+    ) {
+        androidx.compose.material3.Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("小米账号二次验证", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            state.status.ifBlank { "请按页面提示完成验证" },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = onCancel) { Text("取消") }
+                }
+                key(state.notificationUrl) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.loadWithOverviewMode = true
+                                settings.useWideViewPort = true
+                                val cm = CookieManager.getInstance()
+                                cm.setAcceptCookie(true)
+                                cm.setAcceptThirdPartyCookies(this, true)
+                                cm.removeAllCookies(null)
+                                cm.setCookie(
+                                    "https://account.xiaomi.com",
+                                    "deviceId=${state.deviceId}; Domain=.xiaomi.com; Path=/",
+                                )
+                                addJavascriptInterface(WebAuthBridge(onPragma), "MiBandBridge")
+                                webViewClient = object : WebViewClient() {
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        super.onPageStarted(view, url, favicon)
+                                        if (!url.isNullOrBlank()) onUrl(url)
+                                    }
+
+                                    override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                        super.doUpdateVisitedHistory(view, url, isReload)
+                                        if (!url.isNullOrBlank()) onUrl(url)
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        super.onPageFinished(view, url)
+                                        view?.evaluateJavascript(PRAGMA_HOOK_JS, null)
+                                    }
+                                }
+                                loadUrl(state.notificationUrl)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudDevicesDialog(
+    devices: List<CloudDevice>,
+    onSelect: (CloudDevice) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("账号下的设备") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                devices.forEach { device ->
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = device.name.ifBlank { "未知设备" },
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                text = device.mac.ifBlank { "（无 MAC）" },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        val valid = device.authKey.length >= 32
+                        TextButton(
+                            onClick = { onSelect(device) },
+                            enabled = valid,
+                        ) { Text("使用") }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        },
+    )
 }
 
 @Composable
