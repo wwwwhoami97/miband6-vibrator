@@ -11,8 +11,10 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import com.miband6.vibrator.protocol.BandException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
@@ -65,6 +67,9 @@ class BandGatt(context: Context) {
     private var pendingWrite: CompletableDeferred<Unit>? = null
 
     @Volatile
+    private var pendingWriteUuid: UUID? = null
+
+    @Volatile
     private var pendingRead: CompletableDeferred<ByteArray>? = null
 
     @Volatile
@@ -109,8 +114,16 @@ class BandGatt(context: Context) {
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
             Log.d(TAG, "onCharacteristicWrite status=$status uuid=${characteristic.uuid}")
-            val d = pendingWrite
-            pendingWrite = null
+            val d = synchronized(this@BandGatt) {
+                if (pendingWriteUuid != null && pendingWriteUuid != characteristic.uuid) {
+                    Log.w(TAG, "onCharacteristicWrite: 忽略过期回调 uuid=${characteristic.uuid}")
+                    return
+                }
+                val cur = pendingWrite
+                pendingWrite = null
+                pendingWriteUuid = null
+                cur
+            }
             if (status == BluetoothGatt.GATT_SUCCESS) d?.complete(Unit)
             else d?.completeExceptionally(BandException("写特征失败 (status=$status, uuid=${characteristic.uuid})"))
         }
@@ -182,6 +195,7 @@ class BandGatt(context: Context) {
             pendingServices = null
             pendingWrite?.completeExceptionally(ex)
             pendingWrite = null
+            pendingWriteUuid = null
             pendingRead?.completeExceptionally(ex)
             pendingRead = null
             pendingDescriptor?.completeExceptionally(ex)
@@ -231,37 +245,57 @@ class BandGatt(context: Context) {
         return mtu
     }
 
-    /** 写入特征值；noResponse=true 使用 WRITE_TYPE_NO_RESPONSE。 */
+    /** 写入特征值；noResponse=true 使用 WRITE_TYPE_NO_RESPONSE。启动失败（如 GATT 忙）时短暂重试。 */
     suspend fun writeChar(uuid: UUID, value: ByteArray, noResponse: Boolean = true, timeoutMs: Long = 6000) {
         gattMutex.withLock {
             val g = gatt ?: throw BandException("未连接")
             val ch = findCharacteristic(uuid) ?: throw BandException("找不到特征 $uuid")
-            val d = CompletableDeferred<Unit>()
-            pendingWrite = d
             val writeType = if (noResponse) {
                 BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             } else {
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             }
-            val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                // BluetoothStatusCodes.SUCCESS == 0（用字面量避免旧系统校验新 API 常量）
-                g.writeCharacteristic(ch, value, writeType) == 0
-            } else {
-                @Suppress("DEPRECATION")
-                ch.writeType = writeType
-                @Suppress("DEPRECATION")
-                ch.value = value
-                @Suppress("DEPRECATION")
-                g.writeCharacteristic(ch)
+            for (attempt in 0 until 3) {
+                val d = CompletableDeferred<Unit>()
+                synchronized(this) {
+                    pendingWrite = d
+                    pendingWriteUuid = uuid
+                }
+                val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    // BluetoothStatusCodes.SUCCESS == 0（用字面量避免旧系统校验新 API 常量）
+                    g.writeCharacteristic(ch, value, writeType) == 0
+                } else {
+                    @Suppress("DEPRECATION")
+                    ch.writeType = writeType
+                    @Suppress("DEPRECATION")
+                    ch.value = value
+                    @Suppress("DEPRECATION")
+                    g.writeCharacteristic(ch)
+                }
+                if (started) {
+                    try {
+                        withTimeout(timeoutMs) { d.await() }
+                    } catch (e: TimeoutCancellationException) {
+                        clearPendingWrite(d)
+                        throw BandException("写入特征超时 $uuid")
+                    } catch (e: CancellationException) {
+                        clearPendingWrite(d)
+                        throw e
+                    }
+                    return
+                }
+                clearPendingWrite(d)
+                if (attempt < 2) delay(80)
             }
-            if (!started) {
+            throw BandException("写入特征失败 $uuid")
+        }
+    }
+
+    private fun clearPendingWrite(d: CompletableDeferred<Unit>) {
+        synchronized(this) {
+            if (pendingWrite === d) {
                 pendingWrite = null
-                throw BandException("写入特征失败 $uuid")
-            }
-            try {
-                withTimeout(timeoutMs) { d.await() }
-            } catch (e: TimeoutCancellationException) {
-                throw BandException("写入特征超时 $uuid")
+                pendingWriteUuid = null
             }
         }
     }

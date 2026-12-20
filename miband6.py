@@ -509,7 +509,12 @@ class Band:
                 await asyncio.sleep(n * pair / 1000.0)
 
     async def stop_vibration(self):
-        await self.client.write_gatt_char(CHAR_ALERT, bytes([0]), response=False)
+        # 先下发极短的测试模式指令抢占当前震动（单次连续长脉冲下写 2a06 无效），再写 2a06 归零兼容旧行为
+        await self.send_pattern_pairs([(1, 0)])
+        try:
+            await self.client.write_gatt_char(CHAR_ALERT, bytes([0]), response=False)
+        except Exception:
+            pass
 
     async def read_battery(self):
         raw = await self.client.read_gatt_char(CHAR_BATTERY)

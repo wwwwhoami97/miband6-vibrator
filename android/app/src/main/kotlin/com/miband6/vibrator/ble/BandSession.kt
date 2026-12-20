@@ -11,13 +11,17 @@ import com.miband6.vibrator.protocol.putShortLE
 import com.miband6.vibrator.protocol.toHex
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.security.SecureRandom
 import java.time.ZonedDateTime
@@ -96,8 +100,13 @@ class BandSession(
 
     private suspend fun writeChunked(endpoint: Int, data: ByteArray, encrypt: Boolean = true) {
         opMutex.withLock {
-            for (chunk in encoder.encode(endpoint, data, extendedFlags = true, encrypt = encrypt)) {
-                gatt.writeChar(MiBandUuids.CHAR_CHUNKED_WRITE, chunk, noResponse = true)
+            currentCoroutineContext().ensureActive()
+            val chunks = encoder.encode(endpoint, data, extendedFlags = true, encrypt = encrypt)
+            // 一条 2021 消息的分块必须完整发完：中途被取消会导致手环侧 seq 错位，后续指令失效
+            withContext(NonCancellable) {
+                for (chunk in chunks) {
+                    gatt.writeChar(MiBandUuids.CHAR_CHUNKED_WRITE, chunk, noResponse = true)
+                }
             }
         }
     }
@@ -216,10 +225,17 @@ class BandSession(
         writeChunked(ENDPOINT_COMPAT, command, encrypt = true)
     }
 
-    /** 停止震动：向 Alert 特征(2a06)写入 0。 */
+    /**
+     * 停止震动：下发一条极短的测试模式指令抢占当前震动（单次连续长脉冲下写 2a06 无效，实测无效），
+     * 再向 Alert 特征(2a06)写入 0 作为兼容。
+     */
     suspend fun stopVibration() {
-        opMutex.withLock {
+        Log.d(TAG, "stopVibration: sending stop pattern")
+        sendPatternPairs(listOf(1 to 0))
+        try {
             gatt.writeChar(MiBandUuids.CHAR_ALERT, byteArrayOf(0), noResponse = true)
+        } catch (e: Exception) {
+            Log.w(TAG, "stopVibration: alert write failed: ${e.message}")
         }
     }
 
