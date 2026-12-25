@@ -4,9 +4,15 @@ import android.app.Application
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.SystemClock
 import android.webkit.CookieManager
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.miband6.vibrator.audio.AudioReactiveBus
+import com.miband6.vibrator.audio.MediaProjectionService
 import com.miband6.vibrator.auth.CloudDevice
 import com.miband6.vibrator.auth.LoginStartResult
 import com.miband6.vibrator.auth.XiaomiAccountClient
@@ -29,10 +35,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
@@ -66,10 +74,13 @@ data class UiState(
     val loginRegion: String = "cn",
     val webAuth: WebAuthState? = null,
     val cloudDevices: List<CloudDevice> = emptyList(),
+    val audioActive: Boolean = false,
+    val audioMode: String = "beat",
+    val audioSensitivity: Int = 6,
     val vibrating: Boolean = false,
     val logLines: List<String> = emptyList(),
 ) {
-    val canVibrate: Boolean get() = connected && !connecting && !vibrating
+    val canVibrate: Boolean get() = connected && !connecting && !vibrating && !audioActive
     val totalMs: Long get() = steps.sumOf { it.first.toLong() + it.second } * repeat
 }
 
@@ -93,8 +104,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var webAuthPragma: String? = null
     private var pendingLoginDevice: ScanCandidate? = null
+    private val _audioLevel = MutableStateFlow(0f)
+    val audioLevel: StateFlow<Float> = _audioLevel.asStateFlow()
+    private var audioJob: Job? = null
+    private var lastAudioErrorLog = 0L
 
     init {
+        AudioReactiveBus.sensitivity = 0.6f
+        viewModelScope.launch {
+            AudioReactiveBus.errors.collect { msg -> onAudioError(msg) }
+        }
         val patterns = config.customPatterns().keys.toList()
         val bands = config.savedBands()
         val activeAddress = config.address
@@ -706,6 +725,188 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         log("已从账号导入手环档案：$name（$addr）")
     }
 
+    // ---------- 音频律动（捕获手机正在播放的声音） ----------
+
+    fun setAudioMode(mode: String) {
+        if (mode != "beat" && mode != "level") return
+        _uiState.update { it.copy(audioMode = mode) }
+        if (_uiState.value.audioActive) {
+            log("已切换音频模式：${if (mode == "beat") "节拍模式" else "音量律动"}")
+        }
+    }
+
+    fun setAudioSensitivity(value: Int) {
+        val v = value.coerceIn(1, 10)
+        AudioReactiveBus.sensitivity = v / 10f
+        _uiState.update { it.copy(audioSensitivity = v) }
+    }
+
+    /** 用户已同意 MediaProjection 授权后调用：启动前台服务捕获系统播放音频，并开始驱动震动。 */
+    fun startAudioReactive(resultCode: Int, data: Intent) {
+        val s = _uiState.value
+        val sess = session
+        if (!s.connected || sess == null) {
+            log("请先连接手环再开启音频律动")
+            return
+        }
+        if (s.audioActive) return
+        if (s.vibrating || vibrateJob?.isActive == true) {
+            log("请先停止当前震动")
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            log("Android 10 以下不支持捕获系统播放音频")
+            return
+        }
+        AudioReactiveBus.clearUpdates()
+        AudioReactiveBus.sensitivity = s.audioSensitivity / 10f
+        _audioLevel.value = 0f
+        _uiState.update { it.copy(audioActive = true) }
+        val app = getApplication<Application>()
+        val intent = Intent(app, MediaProjectionService::class.java).apply {
+            action = MediaProjectionService.ACTION_START
+            putExtra(MediaProjectionService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(MediaProjectionService.EXTRA_RESULT_DATA, data)
+        }
+        try {
+            ContextCompat.startForegroundService(app, intent)
+        } catch (e: Exception) {
+            _uiState.update { it.copy(audioActive = false) }
+            log("启动系统音频捕获服务失败: ${e.message ?: e.javaClass.simpleName}")
+            return
+        }
+        log("开始音频律动（${if (s.audioMode == "beat") "节拍模式" else "音量律动"}），请播放声音")
+        audioJob?.cancel()
+        audioJob = viewModelScope.launch {
+            try {
+                runAudioReactiveLoop(sess)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                log("音频律动异常: ${e.message ?: e.javaClass.simpleName}")
+                stopAudioReactive(sendStop = false)
+            }
+        }
+    }
+
+    fun stopAudioReactive(sendStop: Boolean = true) {
+        val wasActive = _uiState.value.audioActive || audioJob?.isActive == true
+        val job = audioJob
+        audioJob = null
+        if (_uiState.value.audioActive) {
+            _uiState.update { it.copy(audioActive = false) }
+        }
+        _audioLevel.value = 0f
+        stopAudioService()
+        viewModelScope.launch {
+            try {
+                job?.cancel()
+                if (job != null) {
+                    try {
+                        job.join()
+                    } catch (_: Exception) {
+                    }
+                }
+                if (sendStop) {
+                    val s = session
+                    if (s != null) {
+                        try {
+                            withContext(Dispatchers.IO) { s.stopVibration() }
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            } catch (_: CancellationException) {
+            }
+        }
+        if (wasActive) log("已停止音频律动")
+    }
+
+    private fun stopAudioService() {
+        val app = getApplication<Application>()
+        try {
+            app.stopService(Intent(app, MediaProjectionService::class.java))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun onAudioError(msg: String) {
+        if (!_uiState.value.audioActive) return
+        val job = audioJob
+        audioJob = null
+        job?.cancel()
+        _uiState.update { it.copy(audioActive = false, vibrating = false) }
+        _audioLevel.value = 0f
+        stopAudioService()
+        log("音频律动结束: $msg")
+    }
+
+    private suspend fun runAudioReactiveLoop(sess: BandSession) {
+        var lastPulse = 0L
+        var lastWasLoud = false
+        while (currentCoroutineIsActive()) {
+            val update = withTimeoutOrNull(300) { AudioReactiveBus.updates.receive() }
+            if (update == null) {
+                _audioLevel.value = 0f
+                if (_uiState.value.audioMode == "level" && lastWasLoud) {
+                    sendAudioPulse(sess, null)
+                    lastWasLoud = false
+                }
+                continue
+            }
+            _audioLevel.value = update.level
+            val now = SystemClock.elapsedRealtime()
+            when (_uiState.value.audioMode) {
+                "beat" -> {
+                    if (update.onset && now - lastPulse >= 160) {
+                        lastPulse = now
+                        val pulse = (70 + 90 * update.level.coerceIn(0.2f, 1f)).toInt()
+                        sendAudioPulse(sess, listOf(pulse to 0))
+                    }
+                }
+                else -> {
+                    if (now - lastPulse < 120) continue
+                    lastPulse = now
+                    if (update.level < 0.35f) {
+                        if (lastWasLoud) {
+                            sendAudioPulse(sess, null)
+                            lastWasLoud = false
+                        }
+                    } else {
+                        val norm = ((update.level - 0.35f) / 0.65f).coerceIn(0f, 1f)
+                        val onMs = (50 + 90 * norm).toInt()
+                        sendAudioPulse(sess, listOf(onMs to 0))
+                        lastWasLoud = true
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun sendAudioPulse(sess: BandSession, pairs: List<Pair<Int, Int>>?) {
+        try {
+            withContext(Dispatchers.IO) {
+                if (pairs == null) {
+                    sess.stopVibration()
+                } else {
+                    val code = _uiState.value.intensity
+                    val duty = INTENSITY_LEVELS.firstOrNull { it.key == code }?.duty ?: 1.0
+                    sess.sendPatternPairs(expandIntensity(pairs, duty))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastAudioErrorLog > 2000) {
+                lastAudioErrorLog = now
+                log("音频震动失败: ${e.message ?: e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private suspend fun currentCoroutineIsActive(): Boolean = kotlinx.coroutines.currentCoroutineContext().isActive
+
     // ---------- 连接管理 ----------
 
     fun connect() {
@@ -787,6 +988,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun disconnect() {
+        if (_uiState.value.audioActive || audioJob?.isActive == true) {
+            stopAudioReactive(sendStop = false)
+        }
         val g = gatt
         val s = session
         gatt = null
@@ -803,6 +1007,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun onLinkLost(g: BandGatt) {
         viewModelScope.launch {
             if (gatt !== g) return@launch
+            if (_uiState.value.audioActive || audioJob?.isActive == true) {
+                stopAudioReactive(sendStop = false)
+            }
             gatt = null
             session = null
             vibrateJob?.cancel()
@@ -865,6 +1072,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             log("未连接手环")
             return
         }
+        if (_uiState.value.audioActive) {
+            log("音频律动进行中，请先停止音频律动")
+            return
+        }
         if (vibrateJob?.isActive == true) {
             log("上一次震动尚未结束")
             return
@@ -907,6 +1118,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stop() {
+        if (_uiState.value.audioActive || audioJob?.isActive == true) {
+            stopAudioReactive(sendStop = true)
+            return
+        }
         val s = session
         if (s == null) {
             log("未连接手环")
@@ -931,6 +1146,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scanJob?.cancel()
         loginJob?.cancel()
         webAuthJob?.cancel()
+        audioJob?.cancel()
+        audioJob = null
+        stopAudioService()
+        AudioReactiveBus.clearUpdates()
+        _audioLevel.value = 0f
         scanner.stop()
         val s = session
         val g = gatt

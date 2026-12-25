@@ -9,7 +9,7 @@ from datetime import datetime
 
 import qasync
 from bleak import BleakClient
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -26,13 +26,16 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
+    QSlider,
     QSpinBox,
     QTableWidget,
     QVBoxLayout,
     QWidget,
 )
 
+import audio_vibe
 import fetch_key
 import miband6 as mb
 
@@ -150,12 +153,13 @@ class LoginDialog(QDialog):
 
 class MainWindow(QMainWindow):
     login_progress = Signal(str)
+    audio_level_signal = Signal(float)
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("小米手环6 震动控制")
         self.setMinimumWidth(580)
-        self.resize(580, 720)
+        self.resize(600, 850)
 
         self.client = None
         self.band = None
@@ -167,10 +171,18 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._login_running = False
         self._login_dialog = None
+        self._audio_available = False
+        self._audio_active = False
+        self._audio_capture = None
+        self._audio_task = None
+        self._audio_queue = None
+        self._audio_last_error_log = 0.0
 
         self.login_progress.connect(self._on_login_progress)
+        self.audio_level_signal.connect(self._on_audio_level)
 
         self._build_ui()
+        self._refresh_audio_devices()
         self._load_settings()
         self._update_status()
         self._update_controls()
@@ -222,6 +234,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(preset_box)
 
         layout.addWidget(self._build_editor())
+
+        layout.addWidget(self._build_audio_box())
 
         bottom = QHBoxLayout()
         self.stop_btn = QPushButton("停止震动")
@@ -301,6 +315,76 @@ class MainWindow(QMainWindow):
 
         return box
 
+    def _build_audio_box(self):
+        box = QGroupBox("音频律动（跟随电脑正在播放的声音）")
+        col = QVBoxLayout(box)
+
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel("输出设备"))
+        self.audio_device_combo = QComboBox()
+        self.audio_device_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        row1.addWidget(self.audio_device_combo, 1)
+        self.audio_mode_combo = QComboBox()
+        self.audio_mode_combo.addItem("节拍模式", "beat")
+        self.audio_mode_combo.addItem("音量律动", "level")
+        self.audio_mode_combo.setToolTip(
+            "节拍模式：检测鼓点/瞬态时触发短震；音量律动：随声音响度持续震动"
+        )
+        row1.addWidget(self.audio_mode_combo)
+        col.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel("灵敏度"))
+        self.audio_sens_slider = QSlider(Qt.Orientation.Horizontal)
+        self.audio_sens_slider.setRange(1, 10)
+        self.audio_sens_slider.setValue(6)
+        self.audio_sens_slider.setFixedWidth(100)
+        self.audio_sens_slider.setToolTip("越高越容易触发震动")
+        self.audio_sens_slider.valueChanged.connect(self.on_audio_sensitivity_changed)
+        row2.addWidget(self.audio_sens_slider)
+        row2.addWidget(QLabel("音量"))
+        self.audio_level_bar = QProgressBar()
+        self.audio_level_bar.setRange(0, 100)
+        self.audio_level_bar.setValue(0)
+        self.audio_level_bar.setTextVisible(False)
+        self.audio_level_bar.setFixedWidth(90)
+        self.audio_level_bar.setFixedHeight(10)
+        row2.addWidget(self.audio_level_bar)
+        row2.addStretch(1)
+        self.audio_btn = QPushButton("开始律动")
+        self.audio_btn.clicked.connect(self.on_toggle_audio)
+        row2.addWidget(self.audio_btn)
+        col.addLayout(row2)
+
+        self.audio_status_label = QLabel("")
+        self.audio_status_label.setStyleSheet("color: gray;")
+        col.addWidget(self.audio_status_label)
+        return box
+
+    def _refresh_audio_devices(self):
+        self.audio_device_combo.clear()
+        if not audio_vibe.is_available():
+            self._audio_available = False
+            self.audio_device_combo.addItem("缺少依赖 pyaudiowpatch / numpy")
+            self.log(f"音频律动不可用: {audio_vibe.import_error_text()}")
+            return
+        try:
+            devices = audio_vibe.list_loopback_devices()
+        except Exception as e:
+            self._audio_available = False
+            self.audio_device_combo.addItem("未找到可用输出设备")
+            self.log(f"枚举输出设备失败: {type(e).__name__}: {e}")
+            return
+        if not devices:
+            self._audio_available = False
+            self.audio_device_combo.addItem("未找到可环回输出设备（请确认扬声器/耳机已连接）")
+            return
+        self._audio_available = True
+        for dev in devices:
+            self.audio_device_combo.addItem(audio_vibe.display_name(dev.name), dev.index)
+
     def _load_settings(self):
         cfg = mb.load_config()
         idx = self.intensity_combo.findData(cfg.get("intensity", "strong"))
@@ -335,10 +419,227 @@ class MainWindow(QMainWindow):
         self.connect_btn.setEnabled(not connected and not self._busy)
         self.battery_btn.setEnabled(connected)
         self.stop_btn.setEnabled(connected)
-        can_vibrate = connected and not self._busy and not self._vibrating
+        can_vibrate = connected and not self._busy and not self._vibrating and not self._audio_active
         self.custom_btn.setEnabled(can_vibrate)
         for btn in self._preset_buttons:
             btn.setEnabled(can_vibrate)
+
+        audio_running = self._audio_active
+        self.audio_btn.setText("停止律动" if audio_running else "开始律动")
+        self.audio_btn.setEnabled(
+            self._audio_available
+            and connected
+            and (audio_running or (not self._busy and not self._vibrating))
+        )
+        self.audio_device_combo.setEnabled(self._audio_available and not audio_running)
+        self.audio_mode_combo.setEnabled(self._audio_available and not audio_running)
+        self.audio_sens_slider.setEnabled(self._audio_available)
+        self._update_audio_status(connected)
+
+    def _update_audio_status(self, connected):
+        if not self._audio_available:
+            self.audio_status_label.setText("不可用：缺少 pyaudiowpatch / numpy 或未找到可环回输出设备")
+        elif self._audio_active:
+            mode_txt = "节拍模式" if self.audio_mode_combo.currentData() == "beat" else "音量律动"
+            self.audio_status_label.setText(f"正在跟随系统声音（{mode_txt}）…")
+        elif not connected:
+            self.audio_status_label.setText("连接手环后可开启：播放电脑声音时手环随之震动")
+        else:
+            self.audio_status_label.setText("就绪：点击“开始律动”，播放声音即可")
+
+    # ---------- 音频律动 ----------
+
+    def on_audio_sensitivity_changed(self, value):
+        cap = self._audio_capture
+        if cap is not None:
+            cap.set_sensitivity(value / 10.0)
+
+    def on_toggle_audio(self):
+        if self._audio_active:
+            asyncio.create_task(self._stop_audio_vibe(send_stop=True))
+        else:
+            asyncio.create_task(self._start_audio_vibe())
+
+    def _on_audio_level(self, level):
+        self.audio_level_bar.setValue(int(max(0.0, min(1.0, float(level))) * 100))
+
+    def _enqueue_audio_update(self, update):
+        q = self._audio_queue
+        if q is None:
+            return
+        try:
+            q.put_nowait(update)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                q.put_nowait(update)
+            except asyncio.QueueFull:
+                pass
+
+    async def _start_audio_vibe(self):
+        if self.band is None:
+            self.log("请先连接手环")
+            return
+        if self._audio_active or self._busy:
+            return
+        if not self._audio_available:
+            self.log("音频律动不可用（缺少依赖或未找到环回设备）")
+            return
+        device_index = self.audio_device_combo.currentData()
+        if device_index is None:
+            self.log("请选择用于捕获声音的输出设备")
+            return
+        mode = self.audio_mode_combo.currentData() or "beat"
+        sensitivity = self.audio_sens_slider.value() / 10.0
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=32)
+        self._audio_queue = queue
+
+        def on_update(update):
+            try:
+                self.audio_level_signal.emit(float(update.level))
+            except Exception:
+                pass
+            try:
+                loop.call_soon_threadsafe(self._enqueue_audio_update, update)
+            except RuntimeError:
+                pass
+
+        capture = audio_vibe.SystemAudioCapture(
+            device_index=int(device_index), sensitivity=sensitivity
+        )
+        try:
+            await asyncio.to_thread(capture.start, on_update)
+        except Exception as e:
+            self._audio_queue = None
+            self.log(f"启动系统音频捕获失败: {type(e).__name__}: {e}")
+            return
+        self._audio_capture = capture
+        self._audio_active = True
+        self._audio_last_error_log = 0.0
+        async with self._lock:
+            if self.band is not None:
+                try:
+                    await self.band.stop_vibration()
+                except Exception:
+                    pass
+        mode_txt = "节拍模式" if mode == "beat" else "音量律动"
+        self.log(f"开始音频律动（{mode_txt}，捕获: {self.audio_device_combo.currentText()}）")
+        self._update_controls()
+        self._audio_task = asyncio.create_task(self._audio_send_loop(mode))
+
+    async def _stop_audio_vibe(self, send_stop=True, message=True):
+        was_active = (
+            self._audio_active
+            or self._audio_capture is not None
+            or self._audio_task is not None
+        )
+        self._audio_active = False
+        task = self._audio_task
+        self._audio_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+        capture = self._audio_capture
+        self._audio_capture = None
+        if capture is not None:
+            try:
+                await asyncio.to_thread(capture.stop)
+            except Exception:
+                pass
+        self._audio_queue = None
+        try:
+            self.audio_level_signal.emit(0.0)
+        except Exception:
+            pass
+        if send_stop and self.band is not None:
+            async with self._lock:
+                if self.band is not None:
+                    try:
+                        await self.band.stop_vibration()
+                    except Exception:
+                        pass
+        if message and was_active:
+            self.log("已停止音频律动")
+        self._update_controls()
+
+    async def _audio_send_loop(self, mode):
+        tick = 0.14
+        last_pulse = 0.0
+        last_was_loud = False
+        level_threshold = 0.35
+        try:
+            while True:
+                try:
+                    upd = await asyncio.wait_for(self._audio_queue.get(), timeout=0.3)
+                except asyncio.TimeoutError:
+                    # 系统没有任何声音播放时，WASAPI 环回不会产生回调
+                    try:
+                        self.audio_level_signal.emit(0.0)
+                    except Exception:
+                        pass
+                    if mode == "level" and last_was_loud:
+                        await self._send_audio_pulse(None)
+                        last_was_loud = False
+                    continue
+
+                onset = upd.onset
+                level = upd.level
+                while not self._audio_queue.empty():
+                    nxt = self._audio_queue.get_nowait()
+                    onset = onset or nxt.onset
+                    level = nxt.level
+                now = asyncio.get_running_loop().time()
+
+                if mode == "beat":
+                    if onset and (now - last_pulse) >= 0.16:
+                        last_pulse = now
+                        pulse = int(70 + 90 * max(0.2, min(1.0, level)))
+                        await self._send_audio_pulse([(pulse, 0)])
+                else:
+                    wait = tick - (now - last_pulse)
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    last_pulse = asyncio.get_running_loop().time()
+                    if level < level_threshold:
+                        if last_was_loud:
+                            await self._send_audio_pulse(None)
+                            last_was_loud = False
+                    else:
+                        norm = (level - level_threshold) / (1.0 - level_threshold)
+                        on_ms = int(50 + 90 * max(0.0, min(1.0, norm)))
+                        await self._send_audio_pulse([(on_ms, 0)])
+                        last_was_loud = True
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.log(f"音频律动异常: {type(e).__name__}: {e}")
+
+    async def _send_audio_pulse(self, pairs):
+        async with self._lock:
+            if self.band is None:
+                return
+            try:
+                if pairs is None:
+                    await self.band.stop_vibration()
+                else:
+                    level = self.intensity_combo.currentData()
+                    _, duty = mb.INTENSITY_LEVELS.get(level, mb.INTENSITY_LEVELS["strong"])
+                    expanded = mb.expand_intensity(pairs, duty)
+                    await self.band.send_pattern_pairs(expanded)
+            except Exception as e:
+                now = asyncio.get_running_loop().time()
+                if now - self._audio_last_error_log > 2.0:
+                    self._audio_last_error_log = now
+                    self.log(f"音频震动失败: {type(e).__name__}: {e}")
 
     # ---------- 节奏编辑器 ----------
 
@@ -610,6 +911,11 @@ class MainWindow(QMainWindow):
         self.band = None
         self._battery = None
         self.log("连接已断开")
+        if self._audio_active or self._audio_capture is not None or self._audio_task is not None:
+            try:
+                asyncio.create_task(self._stop_audio_vibe(send_stop=False, message=False))
+            except RuntimeError:
+                pass
         self._update_status()
         self._update_controls()
 
@@ -647,6 +953,9 @@ class MainWindow(QMainWindow):
     def _start_pattern(self, pairs, desc):
         if self.band is None:
             self.log("未连接手环")
+            return
+        if self._audio_active:
+            self.log("音频律动进行中，请先停止音频律动")
             return
         if self._vibrate_task is not None and not self._vibrate_task.done():
             self.log("上一次震动尚未结束")
@@ -692,6 +1001,9 @@ class MainWindow(QMainWindow):
         if self.band is None:
             self.log("未连接手环")
             return
+        if self._audio_active or self._audio_capture is not None or self._audio_task is not None:
+            asyncio.create_task(self._stop_audio_vibe(send_stop=True))
+            return
         if self._vibrate_task is not None and not self._vibrate_task.done():
             self._vibrate_task.cancel()
         asyncio.create_task(self._run_stop())
@@ -714,6 +1026,14 @@ class MainWindow(QMainWindow):
             self.log("登录进行中，请先完成浏览器验证或关闭验证窗口")
             return
         if self.band is None or self._closing:
+            cap = self._audio_capture
+            if cap is not None:
+                try:
+                    cap.stop()
+                except Exception:
+                    pass
+                self._audio_capture = None
+                self._audio_active = False
             event.accept()
             return
         event.ignore()
@@ -721,6 +1041,11 @@ class MainWindow(QMainWindow):
         asyncio.create_task(self._shutdown())
 
     async def _shutdown(self):
+        if self._audio_task is not None or self._audio_capture is not None:
+            try:
+                await self._stop_audio_vibe(send_stop=False, message=False)
+            except Exception:
+                pass
         if self._vibrate_task is not None and not self._vibrate_task.done():
             self._vibrate_task.cancel()
         try:

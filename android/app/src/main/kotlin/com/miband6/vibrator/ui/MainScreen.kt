@@ -1,10 +1,12 @@
 package com.miband6.vibrator.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.location.LocationManager
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -34,10 +36,12 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -65,11 +69,13 @@ import com.miband6.vibrator.auth.CloudDevice
 import com.miband6.vibrator.ble.ScanCandidate
 import com.miband6.vibrator.protocol.INTENSITY_LEVELS
 import com.miband6.vibrator.protocol.PRESETS
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(viewModel: MainViewModel = viewModel()) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val audioLevel by viewModel.audioLevel.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var showSaveDialog by remember { mutableStateOf(false) }
 
@@ -132,6 +138,30 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
                 viewModel.startScan()
             } else {
                 scanPermissionLauncher.launch(missing.toTypedArray())
+            }
+        }
+    }
+
+    val audioProjectionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            viewModel.startAudioReactive(result.resultCode, data)
+        } else {
+            viewModel.report("已取消系统音频捕获授权")
+        }
+    }
+
+    val onAudioClick: () -> Unit = {
+        when {
+            state.audioActive -> viewModel.stopAudioReactive()
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> viewModel.report("Android 10 以下不支持捕获系统播放音频")
+            !state.connected -> viewModel.report("请先连接手环")
+            state.vibrating -> viewModel.report("请先停止当前震动")
+            else -> {
+                val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                audioProjectionLauncher.launch(mpm.createScreenCaptureIntent())
             }
         }
     }
@@ -440,6 +470,62 @@ fun MainScreen(viewModel: MainViewModel = viewModel()) {
                             modifier = Modifier.weight(1f),
                         ) { Text("试震") }
                     }
+                }
+            }
+
+            // 音频律动
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("音频律动（跟随手机正在播放的声音）", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = state.audioMode == "beat",
+                            onClick = { viewModel.setAudioMode("beat") },
+                            label = { Text("节拍模式") },
+                        )
+                        FilterChip(
+                            selected = state.audioMode == "level",
+                            onClick = { viewModel.setAudioMode("level") },
+                            label = { Text("音量律动") },
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text("灵敏度", style = MaterialTheme.typography.bodyMedium)
+                        Slider(
+                            value = state.audioSensitivity.toFloat(),
+                            onValueChange = { viewModel.setAudioSensitivity(it.roundToInt()) },
+                            valueRange = 1f..10f,
+                            steps = 8,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(state.audioSensitivity.toString(), style = MaterialTheme.typography.bodySmall)
+                    }
+                    LinearProgressIndicator(
+                        progress = { audioLevel.coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedButton(
+                        onClick = onAudioClick,
+                        enabled = state.audioActive ||
+                            (state.connected && !state.connecting && !state.vibrating),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(if (state.audioActive) "停止律动" else "开始律动") }
+                    Text(
+                        when {
+                            state.audioActive -> "正在跟随手机声音震动，可点「停止律动」或「停止震动」结束"
+                            Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> "Android 10 以下不支持捕获系统播放音频"
+                            !state.connected -> "连接手环后可开启：播放手机声音时手环随之震动"
+                            else -> "开始时系统会弹出屏幕录制/投射授权，本功能仅用于捕获应用播放的声音，不采集屏幕内容"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
 
